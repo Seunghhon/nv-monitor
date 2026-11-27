@@ -56,8 +56,18 @@ typedef struct {
     unsigned int computeInstanceId;
 } nvmlProcessInfo_t;
 
+typedef struct {
+    unsigned int pid;
+    unsigned long long timeStamp; /* CPU timestamp in microseconds */
+    unsigned int smUtil;
+    unsigned int memUtil;
+    unsigned int encUtil;
+    unsigned int decUtil;
+} nvmlProcessUtilizationSample_t;
+
 #define NVML_SUCCESS 0
 #define NVML_ERROR_NOT_SUPPORTED 3
+#define NVML_ERROR_NOT_FOUND 6
 #define NVML_TEMPERATURE_GPU 0
 #define NVML_CLOCK_GRAPHICS 0
 #define NVML_CLOCK_MEM 2
@@ -79,6 +89,7 @@ static nvmlReturn_t (*pNvmlDeviceGetGraphicsRunningProcesses)(nvmlDevice_t, unsi
 static nvmlReturn_t (*pNvmlDeviceGetFanSpeed)(nvmlDevice_t, unsigned int *);
 static nvmlReturn_t (*pNvmlDeviceGetEncoderUtilization)(nvmlDevice_t, unsigned int *, unsigned int *);
 static nvmlReturn_t (*pNvmlDeviceGetDecoderUtilization)(nvmlDevice_t, unsigned int *, unsigned int *);
+static nvmlReturn_t (*pNvmlDeviceGetProcessUtilization)(nvmlDevice_t, nvmlProcessUtilizationSample_t *, unsigned int *, unsigned long long);
 
 static void *nvml_handle = NULL;
 static int   nvml_ok = 0;
@@ -119,70 +130,10 @@ typedef struct {
     char          type;    /* C=compute, G=graphics */
     double        cpu_pct; /* per-process CPU% */
     long long     elapsed_s; /* wall-clock seconds since process start, -1 if unknown */
+    int           gpu_util;  /* SM% averaged over a recent window, -1 if unavailable */
+    unsigned long long start_ticks; /* starttime from /proc/PID/stat (identity with pid) */
+    unsigned long long cpu_ticks;   /* utime + stime at this sample */
 } GpuProc;
-
-/* ── Per-process CPU tracking ───────────────────────────────────────── */
-
-#define MAX_TRACKED_PIDS 512
-
-typedef struct {
-    unsigned int  pid;
-    unsigned long long ticks; /* utime + stime */
-} ProcCpuSnap;
-
-static ProcCpuSnap prev_proc_snaps[MAX_TRACKED_PIDS];
-static int         prev_proc_count = 0;
-static unsigned long long prev_total_cpu_ticks = 0;
-
-static unsigned long long read_proc_cpu_ticks(unsigned int pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%u/stat", pid);
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    char buf[1024];
-    int n = fread(buf, 1, sizeof(buf) - 1, f);
-    buf[n] = '\0';
-    fclose(f);
-    char *cp = strrchr(buf, ')');
-    if (!cp) return 0;
-    cp += 2;
-    unsigned long utime = 0, stime = 0;
-    sscanf(cp, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu",
-           &utime, &stime);
-    return utime + stime;
-}
-
-/* Wall-clock seconds since the process started (like `ps -o etimes`).
- * Uses starttime (field 22 of /proc/PID/stat, in clock ticks since boot)
- * and /proc/uptime. Returns -1 if unavailable. */
-static long long read_proc_elapsed_s(unsigned int pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%u/stat", pid);
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    char buf[1024];
-    int n = fread(buf, 1, sizeof(buf) - 1, f);
-    buf[n] = '\0';
-    fclose(f);
-    char *cp = strrchr(buf, ')');
-    if (!cp) return -1;
-    cp += 2;
-    /* fields 3..21 skipped, then starttime (22) */
-    unsigned long long start_ticks = 0;
-    if (sscanf(cp, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u "
-                   "%*d %*d %*d %*d %*d %*d %llu", &start_ticks) != 1)
-        return -1;
-    FILE *u = fopen("/proc/uptime", "r");
-    if (!u) return -1;
-    double uptime = 0;
-    int ok = fscanf(u, "%lf", &uptime);
-    fclose(u);
-    if (ok != 1) return -1;
-    long hz = sysconf(_SC_CLK_TCK);
-    if (hz <= 0) hz = 100;
-    double el = uptime - (double)start_ticks / (double)hz;
-    return el < 0 ? 0 : (long long)el;
-}
 
 /* Format elapsed seconds: "MM:SS", "HH:MM:SS", or "Nd HH:MM". */
 static void fmt_elapsed(long long s, char *buf, int len) {
@@ -206,33 +157,6 @@ static unsigned long long read_total_cpu_ticks_sum(void) {
     }
     fclose(f);
     return sum;
-}
-
-static double calc_proc_cpu_pct(unsigned int pid) {
-    unsigned long long cur_ticks = read_proc_cpu_ticks(pid);
-    unsigned long long cur_total = read_total_cpu_ticks_sum();
-    unsigned long long total_delta = cur_total - prev_total_cpu_ticks;
-
-    /* Find previous snapshot for this PID */
-    for (int i = 0; i < prev_proc_count; i++) {
-        if (prev_proc_snaps[i].pid == pid) {
-            unsigned long long proc_delta = cur_ticks - prev_proc_snaps[i].ticks;
-            if (total_delta > 0)
-                return (double)proc_delta / (double)total_delta * 100.0 * num_cpus;
-            return 0.0;
-        }
-    }
-    return 0.0; /* no previous sample */
-}
-
-static void update_proc_cpu_snapshots(GpuProc *procs, int count) {
-    prev_proc_count = 0;
-    for (int i = 0; i < count && prev_proc_count < MAX_TRACKED_PIDS; i++) {
-        prev_proc_snaps[prev_proc_count].pid = procs[i].pid;
-        prev_proc_snaps[prev_proc_count].ticks = read_proc_cpu_ticks(procs[i].pid);
-        prev_proc_count++;
-    }
-    prev_total_cpu_ticks = read_total_cpu_ticks_sum();
 }
 
 /* ── History ring buffers ────────────────────────────────────────────── */
@@ -332,6 +256,7 @@ static int load_nvml(void) {
     LOAD(pNvmlDeviceGetFanSpeed,                  "nvmlDeviceGetFanSpeed");
     LOAD(pNvmlDeviceGetEncoderUtilization,        "nvmlDeviceGetEncoderUtilization");
     LOAD(pNvmlDeviceGetDecoderUtilization,        "nvmlDeviceGetDecoderUtilization");
+    LOAD(pNvmlDeviceGetProcessUtilization,        "nvmlDeviceGetProcessUtilization");
     #undef LOAD
 
     if (!pNvmlInit) return -1;
@@ -585,7 +510,7 @@ static void read_host_name(void) {
 /* Forward declarations for process lookup (used by Tegra GPU scanner) */
 static void get_proc_cmdline(unsigned int pid, char *buf, int len);
 static void get_proc_user(unsigned int pid, char *buf, int len);
-static double calc_proc_cpu_pct(unsigned int pid);
+static void fill_proc_info(GpuProc *p);
 
 /* ── Tegra GPU sysfs fallback (Jetson Orin / Nano / NX / AGX) ──────── */
 
@@ -784,11 +709,9 @@ static int scan_tegra_gpu_procs(GpuProc *procs, int max_procs) {
             GpuProc *p = &procs[n];
             p->pid = pid;
             p->mem_bytes = 0; /* not available via fd scan */
+            p->gpu_id = 0;
             p->type = 'C';
-            p->cpu_pct = calc_proc_cpu_pct(pid);
-            p->elapsed_s = read_proc_elapsed_s(pid);
-            get_proc_cmdline(pid, p->name, sizeof(p->name));
-            get_proc_user(pid, p->user, sizeof(p->user));
+            fill_proc_info(p);
             n++;
         }
     }
@@ -822,9 +745,9 @@ static void get_proc_cmdline(unsigned int pid, char *buf, int len) {
         fclose(f);
         if (n > 0) {
             buf[n] = '\0';
-            /* Replace nulls with spaces */
+            /* Replace nulls and control chars (e.g. newlines in -c code) with spaces */
             for (int i = 0; i < n - 1; i++)
-                if (buf[i] == '\0') buf[i] = ' ';
+                if ((unsigned char)buf[i] < 0x20 || buf[i] == 0x7f) buf[i] = ' ';
             /* Shorten the first arg (command) to its basename, keep the rest */
             char *space = strchr(buf, ' ');
             char *slash = NULL;
@@ -860,6 +783,198 @@ static void get_proc_user(unsigned int pid, char *buf, int len) {
     }
     fclose(f);
     snprintf(buf, len, "?");
+}
+
+/* ── Per-process sampling ───────────────────────────────────────────
+ * Per refresh: /proc/stat and /proc/uptime once, then one /proc/PID/stat
+ * read per GPU process. cmdline and user are read only the first time a
+ * (pid, starttime) pair is seen and copied from the previous sample after
+ * that, so PID reuse cannot mix up two processes. */
+
+#define MAX_TRACKED_PIDS (MAX_GPU_PROCS * 2)
+#define MAX_EXITED 5
+
+typedef struct {
+    unsigned int  pid;
+    unsigned int  gpu_id;
+    long long     runtime_s; /* wall-clock runtime when last seen */
+    time_t        ended;     /* when the exit was noticed */
+    char          user[64];
+    char          name[256];
+} ExitedProc;
+
+static GpuProc prev_procs[MAX_TRACKED_PIDS];
+static int     prev_n = 0;
+static unsigned long long prev_total_cpu_ticks = 0;
+static unsigned long long cur_total_cpu_ticks = 0;
+static double  cur_uptime = -1;
+static long    clk_tck = 0;
+static ExitedProc exited_procs[MAX_EXITED]; /* ring buffer */
+static int     exited_n = 0, exited_head = 0;
+
+/* utime+stime, starttime and state from /proc/PID/stat. 0 on success. */
+static int read_proc_stat(unsigned int pid, unsigned long long *ticks,
+                          unsigned long long *start, char *state) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%u/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char buf[1024];
+    int n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    char *cp = strrchr(buf, ')');
+    if (!cp) return -1;
+    cp += 2;
+    char st = '?';
+    unsigned long utime = 0, stime = 0;
+    unsigned long long start_ticks = 0;
+    /* fields: state(3) ... utime(14) stime(15) ... starttime(22) */
+    if (sscanf(cp, "%c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu "
+                   "%*d %*d %*d %*d %*d %*d %llu",
+               &st, &utime, &stime, &start_ticks) != 4)
+        return -1;
+    if (ticks) *ticks = (unsigned long long)utime + stime;
+    if (start) *start = start_ticks;
+    if (state) *state = st;
+    return 0;
+}
+
+static void begin_proc_sampling(void) {
+    if (clk_tck <= 0) {
+        clk_tck = sysconf(_SC_CLK_TCK);
+        if (clk_tck <= 0) clk_tck = 100;
+    }
+    cur_total_cpu_ticks = read_total_cpu_ticks_sum();
+    cur_uptime = -1;
+    FILE *u = fopen("/proc/uptime", "r");
+    if (u) {
+        if (fscanf(u, "%lf", &cur_uptime) != 1) cur_uptime = -1;
+        fclose(u);
+    }
+}
+
+static const GpuProc *find_prev_proc(unsigned int pid, unsigned long long start) {
+    for (int i = 0; i < prev_n; i++)
+        if (prev_procs[i].pid == pid && prev_procs[i].start_ticks == start)
+            return &prev_procs[i];
+    return NULL;
+}
+
+/* Fill cpu_pct, elapsed_s, name, user (p->pid must be set). */
+static void fill_proc_info(GpuProc *p) {
+    p->cpu_pct = 0.0;
+    p->elapsed_s = -1;
+    p->gpu_util = -1;
+    if (read_proc_stat(p->pid, &p->cpu_ticks, &p->start_ticks, NULL) != 0) {
+        /* not visible in our /proc (exited, or other PID namespace) */
+        p->cpu_ticks = 0;
+        p->start_ticks = 0;
+        snprintf(p->name, sizeof(p->name), "[pid %u]", p->pid);
+        snprintf(p->user, sizeof(p->user), "?");
+        return;
+    }
+    if (cur_uptime >= 0) {
+        double el = cur_uptime - (double)p->start_ticks / (double)clk_tck;
+        p->elapsed_s = el < 0 ? 0 : (long long)el;
+    }
+    const GpuProc *q = find_prev_proc(p->pid, p->start_ticks);
+    if (q) {
+        unsigned long long total_delta = cur_total_cpu_ticks - prev_total_cpu_ticks;
+        if (total_delta > 0 && p->cpu_ticks >= q->cpu_ticks)
+            p->cpu_pct = (double)(p->cpu_ticks - q->cpu_ticks) /
+                         (double)total_delta * 100.0 * num_cpus;
+        memcpy(p->name, q->name, sizeof(p->name));
+        memcpy(p->user, q->user, sizeof(p->user));
+    } else {
+        get_proc_cmdline(p->pid, p->name, sizeof(p->name));
+        get_proc_user(p->pid, p->user, sizeof(p->user));
+    }
+}
+
+/* Per-process SM utilization for one GPU, averaged over the last
+ * max(10 s, 2 x refresh). The driver samples about once a second and gives
+ * each sample to one context, so with several time-sliced processes a
+ * short window jumps between 0/33/66%; 10 s gives a stable share.
+ * One NVML call per GPU per refresh regardless of the window. */
+static void fill_proc_gpu_util(nvmlDevice_t dev, GpuProc *procs, int n) {
+    if (!pNvmlDeviceGetProcessUtilization || n <= 0) return;
+    static nvmlProcessUtilizationSample_t samples[MAX_GPU_PROCS];
+    unsigned int cnt = MAX_GPU_PROCS;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    unsigned long long now_us = (unsigned long long)ts.tv_sec * 1000000ULL +
+                                (unsigned long long)ts.tv_nsec / 1000ULL;
+    unsigned long long win_us = (unsigned long long)(delay_ms * 2 > 10000 ? delay_ms * 2 : 10000) * 1000ULL;
+    int rc = pNvmlDeviceGetProcessUtilization(dev, samples, &cnt, now_us - win_us);
+    if (rc == NVML_ERROR_NOT_FOUND) cnt = 0;      /* no activity in window */
+    else if (rc != NVML_SUCCESS) return;          /* unsupported: stays -1 */
+    for (int i = 0; i < n; i++) {
+        unsigned int sum = 0, k = 0;
+        for (unsigned int j = 0; j < cnt; j++)
+            if (samples[j].pid == procs[i].pid) { sum += samples[j].smUtil; k++; }
+        procs[i].gpu_util = k ? (int)(sum / k) : 0;
+    }
+}
+
+/* Remember the current list; processes that vanished and are dead (or
+ * zombies) go to the recently-finished ring. A process that only released
+ * the GPU but keeps running is not recorded. */
+static void end_proc_sampling(const GpuProc *procs, int n) {
+    for (int i = 0; i < prev_n; i++) {
+        const GpuProc *q = &prev_procs[i];
+        if (q->start_ticks == 0) continue;
+        int seen = 0;
+        for (int j = 0; j < n && !seen; j++)
+            seen = procs[j].pid == q->pid && procs[j].start_ticks == q->start_ticks;
+        for (int k = 0; k < i && !seen; k++) /* multi-GPU process: record once */
+            seen = prev_procs[k].pid == q->pid && prev_procs[k].start_ticks == q->start_ticks;
+        if (seen) continue;
+        unsigned long long st = 0;
+        char state = '?';
+        if (read_proc_stat(q->pid, NULL, &st, &state) == 0 && st == q->start_ticks &&
+            state != 'Z' && state != 'X')
+            continue;
+        ExitedProc *e = &exited_procs[exited_head];
+        e->pid = q->pid;
+        e->gpu_id = q->gpu_id;
+        e->runtime_s = q->elapsed_s;
+        e->ended = time(NULL);
+        memcpy(e->user, q->user, sizeof(e->user));
+        memcpy(e->name, q->name, sizeof(e->name));
+        exited_head = (exited_head + 1) % MAX_EXITED;
+        if (exited_n < MAX_EXITED) exited_n++;
+    }
+    prev_n = n < MAX_TRACKED_PIDS ? n : MAX_TRACKED_PIDS;
+    memcpy(prev_procs, procs, (size_t)prev_n * sizeof(GpuProc));
+    prev_total_cpu_ticks = cur_total_cpu_ticks;
+}
+
+/* Draw the recently-finished list (newest first). Returns the next row. */
+static int draw_exited_procs(int y, int rows, int cols) {
+    if (exited_n == 0 || y + 1 >= rows - 3) return y;
+    y++; /* blank separator */
+    attron(A_BOLD | COLOR_PAIR(7));
+    mvprintw(y, 1, " GPU  %-8s %-10s %10s  %-11s  %s",
+             "PID", "USER", "RUNTIME", "ENDED", "COMMAND  (recently finished)");
+    attroff(A_BOLD | COLOR_PAIR(7));
+    y++;
+    for (int i = 0; i < exited_n && y < rows - 2; i++) {
+        const ExitedProc *e = &exited_procs[(exited_head - 1 - i + MAX_EXITED) % MAX_EXITED];
+        char rt[24], when[24] = "?";
+        fmt_elapsed(e->runtime_s, rt, sizeof(rt));
+        struct tm tmv;
+        if (localtime_r(&e->ended, &tmv)) strftime(when, sizeof(when), "%m-%d %H:%M", &tmv);
+        int name_max = cols - 54;
+        if (name_max < 0) name_max = 0;
+        attron(COLOR_PAIR(8));
+        mvprintw(y, 1, " %3u  %-8u %-10s %10s  %-11s  %-.*s",
+                 e->gpu_id, e->pid, e->user, rt, when, name_max, e->name);
+        attroff(COLOR_PAIR(8));
+        y++;
+    }
+    return y;
 }
 
 /* ── Drawing helpers ────────────────────────────────────────────────── */
@@ -2375,6 +2490,7 @@ static void draw_screen(void) {
 
         GpuProc all_procs_combined[MAX_GPU_PROCS * 2];
         int n_all_combined = 0;
+        begin_proc_sampling();
 
         for (unsigned int d = 0; d < gpu_count; d++) {
             GpuSnapshot *gs = &gpu_snaps[d];
@@ -2447,6 +2563,7 @@ static void draw_screen(void) {
                 if (rc != NVML_SUCCESS) n_gfx = 0;
             } else n_gfx = 0;
 
+            int first_proc_of_gpu = n_all_combined;
             for (unsigned int i = 0; i < n_comp && n_all_combined < MAX_GPU_PROCS * 2; i++) {
                 if (comp_procs[i].pid == 0 || comp_procs[i].pid > 4194304) continue;
                 GpuProc *p = &all_procs_combined[n_all_combined++];
@@ -2455,10 +2572,7 @@ static void draw_screen(void) {
                 unsigned long long pmem = comp_procs[i].usedGpuMemory;
                 p->mem_bytes = (pmem == 0xFFFFFFFFFFFFFFFFULL) ? 0 : pmem;
                 p->type = 'C';
-                p->cpu_pct = calc_proc_cpu_pct(p->pid);
-                p->elapsed_s = read_proc_elapsed_s(p->pid);
-                get_proc_cmdline(p->pid, p->name, sizeof(p->name));
-                get_proc_user(p->pid, p->user, sizeof(p->user));
+                fill_proc_info(p);
             }
             for (unsigned int i = 0; i < n_gfx && n_all_combined < MAX_GPU_PROCS * 2; i++) {
                 if (gfx_procs[i].pid == 0 || gfx_procs[i].pid > 4194304) continue;
@@ -2472,18 +2586,17 @@ static void draw_screen(void) {
                 unsigned long long pmem = gfx_procs[i].usedGpuMemory;
                 p->mem_bytes = (pmem == 0xFFFFFFFFFFFFFFFFULL) ? 0 : pmem;
                 p->type = 'G';
-                p->cpu_pct = calc_proc_cpu_pct(p->pid);
-                p->elapsed_s = read_proc_elapsed_s(p->pid);
-                get_proc_cmdline(p->pid, p->name, sizeof(p->name));
-                get_proc_user(p->pid, p->user, sizeof(p->user));
+                fill_proc_info(p);
             }
+            fill_proc_gpu_util(dev, &all_procs_combined[first_proc_of_gpu],
+                               n_all_combined - first_proc_of_gpu);
         }
 
         /* Tegra fallback for process listing */
         if (n_all_combined == 0 && use_tegra_gpu)
             n_all_combined = scan_tegra_gpu_procs(all_procs_combined, MAX_GPU_PROCS * 2);
 
-        update_proc_cpu_snapshots(all_procs_combined, n_all_combined);
+        end_proc_sampling(all_procs_combined, n_all_combined);
 
         /* Sort processes: by GPU index first, then by sort_mode within each GPU */
         for (int i = 0; i < n_all_combined - 1; i++)
@@ -2582,8 +2695,8 @@ static void draw_screen(void) {
             /* Combined process list with GPU column */
             if (n_all_combined > 0 && y < rows - 3) {
                 attron(A_BOLD | COLOR_PAIR(7));
-                mvprintw(y, 1, " GPU  %-8s %-10s %-4s %9s %-10s %10s  %s",
-                         "PID", "USER", "TYPE", "CPU%", "GPU-MEM", "TIME", "COMMAND");
+                mvprintw(y, 1, " GPU  %-8s %-10s %-4s %5s %9s %-10s %10s  %s",
+                         "PID", "USER", "TYPE", "GPU%", "CPU%", "GPU-MEM", "TIME", "COMMAND");
                 attroff(A_BOLD | COLOR_PAIR(7));
                 y++;
 
@@ -2596,7 +2709,11 @@ static void draw_screen(void) {
                     char et[24];
                     fmt_elapsed(p->elapsed_s, et, sizeof(et));
 
-                    int name_max = cols - 70;
+                    char gu[16];
+                    if (p->gpu_util >= 0) snprintf(gu, sizeof(gu), "%d%%", p->gpu_util);
+                    else snprintf(gu, sizeof(gu), "-");
+
+                    int name_max = cols - 76;
                     if (name_max < 0) name_max = 0;
                     char truncname[256];
                     snprintf(truncname, sizeof(truncname), "%-.*s", name_max, p->name);
@@ -2609,7 +2726,7 @@ static void draw_screen(void) {
                     attron(COLOR_PAIR(pc));
                     printw("%-4c", p->type);
                     attroff(COLOR_PAIR(pc));
-                    printw(" %8.1f%% %-10s ", p->cpu_pct, mb);
+                    printw(" %5s %8.1f%% %-10s ", gu, p->cpu_pct, mb);
                     attron(COLOR_PAIR(6));
                     printw("%10s", et);
                     attroff(COLOR_PAIR(6));
@@ -2625,8 +2742,8 @@ static void draw_screen(void) {
                 double other_cpu = total_cpu - gpu_proc_cpu;
                 if (other_cpu < 0) other_cpu = 0;
                 attron(COLOR_PAIR(8));
-                mvprintw(y, 1, " %3s  %-8s %-10s %-4s %8.1f%%",
-                         "", "", "", "", other_cpu);
+                mvprintw(y, 1, " %3s  %-8s %-10s %-4s %5s %8.1f%%",
+                         "", "", "", "", "", other_cpu);
                 printw(" %-10s %10s  %s", "", "", "(other processes)");
                 attroff(COLOR_PAIR(8));
                 y++;
@@ -2697,8 +2814,8 @@ static void draw_screen(void) {
 
                 if (n_this_gpu > 0) {
                     attron(A_BOLD | COLOR_PAIR(7));
-                    mvprintw(y, 1, "  %-8s %-12s %-4s %9s %-12s %10s  %s",
-                             "PID", "USER", "TYPE", "CPU%", "GPU-MEM", "TIME", "COMMAND");
+                    mvprintw(y, 1, "  %-8s %-12s %-4s %5s %9s %-12s %10s  %s",
+                             "PID", "USER", "TYPE", "GPU%", "CPU%", "GPU-MEM", "TIME", "COMMAND");
                     attroff(A_BOLD | COLOR_PAIR(7));
                     y++;
 
@@ -2712,7 +2829,11 @@ static void draw_screen(void) {
                         char et[24];
                         fmt_elapsed(p->elapsed_s, et, sizeof(et));
 
-                        int name_max = cols - 66;
+                        char gu[16];
+                        if (p->gpu_util >= 0) snprintf(gu, sizeof(gu), "%d%%", p->gpu_util);
+                        else snprintf(gu, sizeof(gu), "-");
+
+                        int name_max = cols - 72;
                         if (name_max < 0) name_max = 0;
                         char truncname[256];
                         snprintf(truncname, sizeof(truncname), "%-.*s", name_max, p->name);
@@ -2722,7 +2843,7 @@ static void draw_screen(void) {
                         attron(COLOR_PAIR(pc));
                         printw("%-4c", p->type);
                         attroff(COLOR_PAIR(pc));
-                        printw(" %8.1f%% %-12s ", p->cpu_pct, mb);
+                        printw(" %5s %8.1f%% %-12s ", gu, p->cpu_pct, mb);
                         attron(COLOR_PAIR(6));
                         printw("%10s", et);
                         attroff(COLOR_PAIR(6));
@@ -2740,14 +2861,16 @@ static void draw_screen(void) {
                     double other_cpu = total_cpu - gpu_proc_cpu;
                     if (other_cpu < 0) other_cpu = 0;
                     attron(COLOR_PAIR(8));
-                    mvprintw(y, 1, "  %-8s %-12s %-4s %8.1f%%",
-                             "", "", "", other_cpu);
+                    mvprintw(y, 1, "  %-8s %-12s %-4s %5s %8.1f%%",
+                             "", "", "", "", other_cpu);
                     printw(" %-12s %10s  %s", "", "", "(other processes)");
                     attroff(COLOR_PAIR(8));
                     y++;
                 }
             }
         }
+
+        y = draw_exited_procs(y, rows, cols);
 
         last_gpu_util = gpu_util_n > 0 ? gpu_util_sum / gpu_util_n : 0;
     }
