@@ -133,6 +133,7 @@ typedef struct {
     int           gpu_util;  /* SM% averaged over a recent window, -1 if unavailable */
     unsigned long long start_ticks; /* starttime from /proc/PID/stat (identity with pid) */
     unsigned long long cpu_ticks;   /* utime + stime at this sample */
+    int           color;     /* color pair for this process's bar segment */
 } GpuProc;
 
 /* Format elapsed seconds: "MM:SS", "HH:MM:SS", or "Nd HH:MM". */
@@ -979,41 +980,87 @@ static int draw_exited_procs(int y, int rows, int cols) {
 
 /* ── Drawing helpers ────────────────────────────────────────────────── */
 
-static void draw_bar(int y, int x, int width, double pct, int color_pair) {
-    int filled = (int)(pct / 100.0 * width + 0.5);
-    if (filled > width) filled = width;
-
-    move(y, x);
+/* htop-style bars: "[||||||      ]". Fill is '|' in the series color,
+ * the rest is blank; brackets are drawn inside the given width. */
+static void bar_cells(char glyph, int n, int color_pair) {
+    if (n <= 0) return;
     attron(COLOR_PAIR(color_pair));
-    for (int i = 0; i < filled; i++)
-        addch(ACS_BLOCK);
+    for (int i = 0; i < n; i++) addch(glyph);
     attroff(COLOR_PAIR(color_pair));
+}
 
-    attron(COLOR_PAIR(8)); /* dim */
-    for (int i = filled; i < width; i++)
-        addch(ACS_BULLET);
-    attroff(COLOR_PAIR(8));
+/* Draw '[' at x and ']' at x+width-1; return inner width (cursor after '['). */
+static int bar_open(int y, int x, int width) {
+    if (width < 3) { move(y, x); return width; }
+    attron(A_BOLD);
+    mvaddch(y, x + width - 1, ']');
+    mvaddch(y, x, '[');
+    attroff(A_BOLD);
+    return width - 2;
+}
+
+static void draw_bar(int y, int x, int width, double pct, int color_pair) {
+    int w = bar_open(y, x, width);
+    int filled = (int)(pct / 100.0 * w + 0.5);
+    if (filled > w) filled = w;
+    if (filled < 0) filled = 0;
+    bar_cells('|', filled, color_pair);
+    bar_cells(' ', w - filled, 8);
 }
 
 static void draw_bar_segmented(int y, int x, int width,
                                double pct_used, double pct_bufcache,
                                int color_used, int color_cache) {
-    int filled_used = (int)(pct_used / 100.0 * width + 0.5);
-    int filled_cache = (int)(pct_bufcache / 100.0 * width + 0.5);
-    if (filled_used + filled_cache > width) filled_cache = width - filled_used;
+    int w = bar_open(y, x, width);
+    int filled_used = (int)(pct_used / 100.0 * w + 0.5);
+    int filled_cache = (int)(pct_bufcache / 100.0 * w + 0.5);
+    if (filled_used > w) filled_used = w;
+    if (filled_used + filled_cache > w) filled_cache = w - filled_used;
+    bar_cells('|', filled_used, color_used);
+    bar_cells('|', filled_cache, color_cache);
+    bar_cells(' ', w - filled_used - filled_cache, 8);
+}
 
-    move(y, x);
-    attron(COLOR_PAIR(color_used));
-    for (int i = 0; i < filled_used; i++) addch(ACS_BLOCK);
-    attroff(COLOR_PAIR(color_used));
+/* Per-process segment colors: pairs PROC_PAIR_BASE .. +PROC_NCOLORS-1 */
+#define PROC_PAIR_BASE 9
+#define PROC_NCOLORS   6
 
-    attron(COLOR_PAIR(color_cache));
-    for (int i = 0; i < filled_cache; i++) addch(ACS_BLOCK);
-    attroff(COLOR_PAIR(color_cache));
+/* GPU utilization bar split by process. The bar length is the device
+ * utilization; it is divided among processes in proportion to their
+ * per-process GPU% (recent window). Cells are assigned by largest
+ * remainder so they always add up to the bar length. Falls back to a
+ * plain bar when no per-process data is available. */
+static void draw_gpu_proc_bar(int y, int x, int width, double total_pct,
+                              const GpuProc *procs, int n, unsigned int gpu,
+                              int fallback_color) {
+    int idx[64], share[64], k = 0, sum = 0;
+    for (int i = 0; i < n && k < 64; i++)
+        if (procs[i].gpu_id == gpu && procs[i].gpu_util > 0) {
+            idx[k] = i; share[k] = procs[i].gpu_util; sum += share[k]; k++;
+        }
+    if (sum == 0) { draw_bar(y, x, width, total_pct, fallback_color); return; }
 
-    attron(COLOR_PAIR(8));
-    for (int i = filled_used + filled_cache; i < width; i++) addch(ACS_BULLET);
-    attroff(COLOR_PAIR(8));
+    int outer = width;
+    width = bar_open(y, x, outer);
+    int total = (int)(total_pct / 100.0 * width + 0.5);
+    if (total > width) total = width;
+    int cells[64], used = 0;
+    double rem[64];
+    for (int j = 0; j < k; j++) {
+        double exact = (double)total * share[j] / sum;
+        cells[j] = (int)exact;
+        rem[j] = exact - cells[j];
+        used += cells[j];
+    }
+    while (used < total) { /* hand out leftovers by largest remainder */
+        int best = 0;
+        for (int j = 1; j < k; j++) if (rem[j] > rem[best]) best = j;
+        cells[best]++; rem[best] = -1; used++;
+    }
+
+    for (int j = 0; j < k; j++)
+        bar_cells('|', cells[j], procs[idx[j]].color);
+    bar_cells(' ', width - total, 8);
 }
 
 static const char *fmt_bytes(unsigned long long bytes, char *buf, int len) {
@@ -2617,6 +2664,12 @@ static void draw_screen(void) {
                 }
             }
 
+        /* Segment color per process: k-th process of its GPU in display order */
+        for (int i = 0, k = 0; i < n_all_combined; i++) {
+            if (i > 0 && all_procs_combined[i].gpu_id != all_procs_combined[i - 1].gpu_id) k = 0;
+            all_procs_combined[i].color = PROC_PAIR_BASE + (k++ % PROC_NCOLORS);
+        }
+
         /* ── Render: compact or detailed ──────────────────────────── */
         if (use_compact) {
             /* Compact: one row per GPU with mini-bars */
@@ -2657,7 +2710,8 @@ static void draw_screen(void) {
                 /* Util mini-bar */
                 int bar_x = cols > 80 ? 30 : 18;
                 int util_color = gs->util_gpu > 90 ? 1 : (gs->util_gpu > 60 ? 3 : 6);
-                draw_bar(y, bar_x, mini_bar_w, (double)gs->util_gpu, util_color);
+                draw_gpu_proc_bar(y, bar_x, mini_bar_w, (double)gs->util_gpu,
+                                  all_procs_combined, n_all_combined, d, util_color);
                 mvprintw(y, bar_x + mini_bar_w + 1, "%3u%%", gs->util_gpu);
 
                 /* Temp, power, clock */
@@ -2726,7 +2780,11 @@ static void draw_screen(void) {
                     attron(COLOR_PAIR(pc));
                     printw("%-4c", p->type);
                     attroff(COLOR_PAIR(pc));
-                    printw(" %5s %8.1f%% %-10s ", gu, p->cpu_pct, mb);
+                    printw(" ");
+                    if (p->gpu_util > 0) attron(A_BOLD | COLOR_PAIR(p->color));
+                    printw("%5s", gu);
+                    if (p->gpu_util > 0) attroff(A_BOLD | COLOR_PAIR(p->color));
+                    printw(" %8.1f%% %-10s ", p->cpu_pct, mb);
                     attron(COLOR_PAIR(6));
                     printw("%10s", et);
                     attroff(COLOR_PAIR(6));
@@ -2771,7 +2829,8 @@ static void draw_screen(void) {
                     int bw = cols - bx - 7;
                     if (bw < 10) bw = 10;
                     int color = gs->util_gpu > 90 ? 1 : (gs->util_gpu > 60 ? 3 : 6);
-                    draw_bar(y, bx, bw, (double)gs->util_gpu, color);
+                    draw_gpu_proc_bar(y, bx, bw, (double)gs->util_gpu,
+                                      all_procs_combined, n_all_combined, d, color);
                     mvprintw(y, bx + bw + 1, "%3u%%", gs->util_gpu);
                 }
                 y++;
@@ -2843,7 +2902,11 @@ static void draw_screen(void) {
                         attron(COLOR_PAIR(pc));
                         printw("%-4c", p->type);
                         attroff(COLOR_PAIR(pc));
-                        printw(" %5s %8.1f%% %-12s ", gu, p->cpu_pct, mb);
+                        printw(" ");
+                        if (p->gpu_util > 0) attron(A_BOLD | COLOR_PAIR(p->color));
+                        printw("%5s", gu);
+                        if (p->gpu_util > 0) attroff(A_BOLD | COLOR_PAIR(p->color));
+                        printw(" %8.1f%% %-12s ", p->cpu_pct, mb);
                         attron(COLOR_PAIR(6));
                         printw("%10s", et);
                         attroff(COLOR_PAIR(6));
@@ -3073,6 +3136,15 @@ int main(int argc, char *argv[]) {
             init_pair(6, COLOR_CYAN,    -1); /* headers/gpu */
             init_pair(7, COLOR_WHITE,   -1); /* bold text */
             init_pair(8, 244,           -1); /* dim/gray (256-color) */
+            /* per-process GPU bar segments */
+            if (COLORS >= 256) {
+                const short pc[PROC_NCOLORS] = { 78, 170, 214, 75, 204, 116 };
+                for (int i = 0; i < PROC_NCOLORS; i++) init_pair(PROC_PAIR_BASE + i, pc[i], -1);
+            } else {
+                const short pc[PROC_NCOLORS] = { COLOR_GREEN, COLOR_MAGENTA, COLOR_YELLOW,
+                                                 COLOR_BLUE, COLOR_RED, COLOR_CYAN };
+                for (int i = 0; i < PROC_NCOLORS; i++) init_pair(PROC_PAIR_BASE + i, pc[i], -1);
+            }
         }
 
         int log_elapsed = 0;
