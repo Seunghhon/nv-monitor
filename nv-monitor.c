@@ -118,6 +118,7 @@ typedef struct {
     char          user[64];
     char          type;    /* C=compute, G=graphics */
     double        cpu_pct; /* per-process CPU% */
+    long long     elapsed_s; /* wall-clock seconds since process start, -1 if unknown */
 } GpuProc;
 
 /* ── Per-process CPU tracking ───────────────────────────────────────── */
@@ -149,6 +150,47 @@ static unsigned long long read_proc_cpu_ticks(unsigned int pid) {
     sscanf(cp, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu",
            &utime, &stime);
     return utime + stime;
+}
+
+/* Wall-clock seconds since the process started (like `ps -o etimes`).
+ * Uses starttime (field 22 of /proc/PID/stat, in clock ticks since boot)
+ * and /proc/uptime. Returns -1 if unavailable. */
+static long long read_proc_elapsed_s(unsigned int pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%u/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char buf[1024];
+    int n = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+    char *cp = strrchr(buf, ')');
+    if (!cp) return -1;
+    cp += 2;
+    /* fields 3..21 skipped, then starttime (22) */
+    unsigned long long start_ticks = 0;
+    if (sscanf(cp, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u "
+                   "%*d %*d %*d %*d %*d %*d %llu", &start_ticks) != 1)
+        return -1;
+    FILE *u = fopen("/proc/uptime", "r");
+    if (!u) return -1;
+    double uptime = 0;
+    int ok = fscanf(u, "%lf", &uptime);
+    fclose(u);
+    if (ok != 1) return -1;
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+    double el = uptime - (double)start_ticks / (double)hz;
+    return el < 0 ? 0 : (long long)el;
+}
+
+/* Format elapsed seconds: "MM:SS", "HH:MM:SS", or "Nd HH:MM". */
+static void fmt_elapsed(long long s, char *buf, int len) {
+    if (s < 0) { snprintf(buf, len, "-"); return; }
+    long long d = s / 86400, h = (s / 3600) % 24, m = (s / 60) % 60, sec = s % 60;
+    if (d > 0)       snprintf(buf, len, "%lldd %02lld:%02lld", d, h, m);
+    else if (h > 0)  snprintf(buf, len, "%lld:%02lld:%02lld", h, m, sec);
+    else             snprintf(buf, len, "%02lld:%02lld", m, sec);
 }
 
 static unsigned long long read_total_cpu_ticks_sum(void) {
@@ -744,6 +786,7 @@ static int scan_tegra_gpu_procs(GpuProc *procs, int max_procs) {
             p->mem_bytes = 0; /* not available via fd scan */
             p->type = 'C';
             p->cpu_pct = calc_proc_cpu_pct(pid);
+            p->elapsed_s = read_proc_elapsed_s(pid);
             get_proc_cmdline(pid, p->name, sizeof(p->name));
             get_proc_user(pid, p->user, sizeof(p->user));
             n++;
@@ -2413,6 +2456,7 @@ static void draw_screen(void) {
                 p->mem_bytes = (pmem == 0xFFFFFFFFFFFFFFFFULL) ? 0 : pmem;
                 p->type = 'C';
                 p->cpu_pct = calc_proc_cpu_pct(p->pid);
+                p->elapsed_s = read_proc_elapsed_s(p->pid);
                 get_proc_cmdline(p->pid, p->name, sizeof(p->name));
                 get_proc_user(p->pid, p->user, sizeof(p->user));
             }
@@ -2429,6 +2473,7 @@ static void draw_screen(void) {
                 p->mem_bytes = (pmem == 0xFFFFFFFFFFFFFFFFULL) ? 0 : pmem;
                 p->type = 'G';
                 p->cpu_pct = calc_proc_cpu_pct(p->pid);
+                p->elapsed_s = read_proc_elapsed_s(p->pid);
                 get_proc_cmdline(p->pid, p->name, sizeof(p->name));
                 get_proc_user(p->pid, p->user, sizeof(p->user));
             }
@@ -2537,8 +2582,8 @@ static void draw_screen(void) {
             /* Combined process list with GPU column */
             if (n_all_combined > 0 && y < rows - 3) {
                 attron(A_BOLD | COLOR_PAIR(7));
-                mvprintw(y, 1, " GPU  %-8s %-10s %-4s %9s %-10s %s",
-                         "PID", "USER", "TYPE", "CPU%", "GPU-MEM", "COMMAND");
+                mvprintw(y, 1, " GPU  %-8s %-10s %-4s %9s %-10s %10s  %s",
+                         "PID", "USER", "TYPE", "CPU%", "GPU-MEM", "TIME", "COMMAND");
                 attroff(A_BOLD | COLOR_PAIR(7));
                 y++;
 
@@ -2548,7 +2593,10 @@ static void draw_screen(void) {
                     if (p->mem_bytes > 0) fmt_bytes(p->mem_bytes, mb, sizeof(mb));
                     else snprintf(mb, sizeof(mb), "N/A");
 
-                    int name_max = cols - 58;
+                    char et[24];
+                    fmt_elapsed(p->elapsed_s, et, sizeof(et));
+
+                    int name_max = cols - 70;
                     if (name_max < 0) name_max = 0;
                     char truncname[256];
                     snprintf(truncname, sizeof(truncname), "%-.*s", name_max, p->name);
@@ -2561,7 +2609,11 @@ static void draw_screen(void) {
                     attron(COLOR_PAIR(pc));
                     printw("%-4c", p->type);
                     attroff(COLOR_PAIR(pc));
-                    printw(" %8.1f%% %-10s %s", p->cpu_pct, mb, truncname);
+                    printw(" %8.1f%% %-10s ", p->cpu_pct, mb);
+                    attron(COLOR_PAIR(6));
+                    printw("%10s", et);
+                    attroff(COLOR_PAIR(6));
+                    printw("  %s", truncname);
                     y++;
                 }
 
@@ -2575,7 +2627,7 @@ static void draw_screen(void) {
                 attron(COLOR_PAIR(8));
                 mvprintw(y, 1, " %3s  %-8s %-10s %-4s %8.1f%%",
                          "", "", "", "", other_cpu);
-                printw(" %-10s %s", "", "(other processes)");
+                printw(" %-10s %10s  %s", "", "", "(other processes)");
                 attroff(COLOR_PAIR(8));
                 y++;
             }
@@ -2645,8 +2697,8 @@ static void draw_screen(void) {
 
                 if (n_this_gpu > 0) {
                     attron(A_BOLD | COLOR_PAIR(7));
-                    mvprintw(y, 1, "  %-8s %-12s %-4s %9s %-12s %s",
-                             "PID", "USER", "TYPE", "CPU%", "GPU-MEM", "COMMAND");
+                    mvprintw(y, 1, "  %-8s %-12s %-4s %9s %-12s %10s  %s",
+                             "PID", "USER", "TYPE", "CPU%", "GPU-MEM", "TIME", "COMMAND");
                     attroff(A_BOLD | COLOR_PAIR(7));
                     y++;
 
@@ -2657,7 +2709,10 @@ static void draw_screen(void) {
                         if (p->mem_bytes > 0) fmt_bytes(p->mem_bytes, mb, sizeof(mb));
                         else snprintf(mb, sizeof(mb), "N/A");
 
-                        int name_max = cols - 54;
+                        char et[24];
+                        fmt_elapsed(p->elapsed_s, et, sizeof(et));
+
+                        int name_max = cols - 66;
                         if (name_max < 0) name_max = 0;
                         char truncname[256];
                         snprintf(truncname, sizeof(truncname), "%-.*s", name_max, p->name);
@@ -2667,7 +2722,11 @@ static void draw_screen(void) {
                         attron(COLOR_PAIR(pc));
                         printw("%-4c", p->type);
                         attroff(COLOR_PAIR(pc));
-                        printw(" %8.1f%% %-12s %s", p->cpu_pct, mb, truncname);
+                        printw(" %8.1f%% %-12s ", p->cpu_pct, mb);
+                        attron(COLOR_PAIR(6));
+                        printw("%10s", et);
+                        attroff(COLOR_PAIR(6));
+                        printw("  %s", truncname);
                         y++;
                     }
                 }
@@ -2683,7 +2742,7 @@ static void draw_screen(void) {
                     attron(COLOR_PAIR(8));
                     mvprintw(y, 1, "  %-8s %-12s %-4s %8.1f%%",
                              "", "", "", other_cpu);
-                    printw(" %-12s %s", "", "(other processes)");
+                    printw(" %-12s %10s  %s", "", "", "(other processes)");
                     attroff(COLOR_PAIR(8));
                     y++;
                 }
